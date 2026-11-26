@@ -172,9 +172,40 @@ async function runAuthorize(
   sdk: DiscordSDK,
   clientId: string
 ): Promise<{ user: DiscordProfile | null; scopes: string[] }> {
-  // Try requesting identify + guilds.join first; if guilds.join is rejected by
-  // Discord (e.g. invalid scope / missing bot config) or token exchange fails,
-  // fall back immediately to ['identify'] so the OAuth authorization popup still works.
+  // 1. Silent check first (`prompt: 'none'`) so returning users who already
+  //    authorized Bible Songs sign in silently without seeing the OAuth modal again.
+  //    Note: checking `['identify']` with `prompt: 'none'` avoids Discord forcing a
+  //    re-prompt for `guilds.join` on every subsequent launch.
+  try {
+    const silentResult = await withTimeout(
+      sdk.commands.authorize({
+        client_id: clientId,
+        response_type: 'code',
+        state: '',
+        prompt: 'none',
+        scope: ['identify'],
+      }),
+      8000,
+      'authorize(silent)'
+    );
+
+    if (silentResult) {
+      const authenticated = await exchangeAndAuthenticate(
+        sdk,
+        clientId,
+        silentResult as { code?: string; access_token?: string }
+      );
+      if (authenticated.user) {
+        return authenticated;
+      }
+    }
+  } catch {
+    // Expected for first-time users who have not authorized the app yet.
+  }
+
+  // 2. First-time (or revoked) user: open interactive Discord OAuth popup once.
+  //    Request identify + guilds.join first; if guilds.join is rejected by
+  //    Discord (e.g. invalid scope / missing bot config), fall back to ['identify'].
   const scopeAttempts: Array<Array<'identify' | 'guilds.join'>> = [
     ['identify', 'guilds.join'],
     ['identify'],
@@ -183,8 +214,6 @@ async function runAuthorize(
   for (let i = 0; i < scopeAttempts.length; i++) {
     const scopes = scopeAttempts[i];
     try {
-      // Omit `prompt` so Discord automatically opens the OAuth consent popup
-      // for unauthenticated users and resolves silently for returning users.
       const result = await withTimeout(
         sdk.commands.authorize({
           client_id: clientId,
@@ -192,7 +221,7 @@ async function runAuthorize(
           state: '',
           scope: scopes,
         }),
-        60000,
+        180000,
         `authorize(${scopes.join(',')})`
       );
 
@@ -205,7 +234,6 @@ async function runAuthorize(
     } catch (err) {
       console.warn(`[Discord] authorize/exchange failed for [${scopes.join(', ')}]:`, err);
       if (isUserCancelledError(err)) {
-        // User explicitly cancelled the modal; do not re-prompt immediately.
         break;
       }
     }

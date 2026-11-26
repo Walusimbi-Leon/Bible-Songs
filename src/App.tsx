@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Music2, MessageSquare, Trophy, Users } from 'lucide-react';
+import { Music2, MessageSquare, Trophy, Users, Heart } from 'lucide-react';
+import { inDiscordFrame, openExternalUrl } from './discord';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { useCommunity } from './hooks/useCommunity';
 import { Header } from './components/Header';
@@ -216,15 +217,52 @@ export default function App() {
                 <Trophy className="h-3.5 w-3.5 text-amber-400" />
                 Rankings
               </button>
+              <a
+                id="mobile-support-developer-btn"
+                href="https://donate-to-sgss.pages.dev"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => {
+                  if (inDiscordFrame) {
+                    e.preventDefault();
+                    openExternalUrl('https://donate-to-sgss.pages.dev');
+                  }
+                }}
+                title="Support Developer — Donate to SGSS"
+                className="flex-1 flex items-center justify-center gap-1.5 rounded-xl bg-amber-500/15 py-2.5 text-xs font-semibold text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 active:scale-95 cursor-pointer"
+              >
+                <Heart className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                <span>Support</span>
+              </a>
             </div>
           </div>
         </div>
       </main>
 
       {/* Footer */}
-      <footer className="relative z-10 px-6 sm:px-10 py-5 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-2 text-[10px] uppercase tracking-[0.25em] text-white/30">
-        <span>© SGSS Songs</span>
-        <span className="hidden md:inline">SGSS Audio Collection • 24/7 Continuous Radio</span>
+      <footer className="relative z-10 px-6 sm:px-10 py-5 border-t border-white/[0.06] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-white/50">
+        <div className="flex items-center gap-3">
+          <span className="text-[10px] uppercase tracking-[0.25em] text-white/30">© SGSS Songs</span>
+          <span className="hidden md:inline text-white/20">•</span>
+          <span className="hidden md:inline text-[10px] uppercase tracking-[0.25em] text-white/30">SGSS Audio Collection • 24/7 Continuous Radio</span>
+        </div>
+        <a
+          id="footer-support-developer-btn"
+          href="https://donate-to-sgss.pages.dev"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={e => {
+            if (inDiscordFrame) {
+              e.preventDefault();
+              openExternalUrl('https://donate-to-sgss.pages.dev');
+            }
+          }}
+          title="Support Developer — Donate to SGSS"
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 hover:text-amber-200 hover:bg-amber-500/25 transition-all font-medium text-xs shadow-[0_0_15px_rgba(245,158,11,0.12)] active:scale-95"
+        >
+          <Heart className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+          <span>Support Developer</span>
+        </a>
         <div className="flex items-center gap-2">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
           <span className="text-white/50 lowercase tracking-normal text-[11px] font-mono">
