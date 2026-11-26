@@ -340,6 +340,101 @@ async function startServer() {
   }, 15_000);
 
   // API Routes
+  app.get('/api/discord-config', (_req, res) => {
+    res.json({
+      clientId: process.env.DISCORD_CLIENT_ID || ''
+    });
+  });
+
+  const handleDiscordExchange = async (req: express.Request, res: express.Response) => {
+    try {
+      const { code, client_id, clientId, redirect_uri } = req.body || {};
+      if (!code || typeof code !== 'string') {
+        return res.status(400).json({ error: 'Authorization code is required' });
+      }
+      const effectiveClientId = process.env.DISCORD_CLIENT_ID || client_id || clientId;
+      const clientSecret = process.env.DISCORD_CLIENT_SECRET;
+      if (!effectiveClientId || !clientSecret) {
+        return res.status(500).json({
+          error: 'Discord OAuth is not configured on the server (missing client_id or DISCORD_CLIENT_SECRET)'
+        });
+      }
+
+      const configuredRedirect = process.env.REDIRECT_URI || redirect_uri || '';
+      const exchangeToken = async (redir?: string) => {
+        const params = new URLSearchParams({
+          client_id: effectiveClientId,
+          client_secret: clientSecret,
+          grant_type: 'authorization_code',
+          code
+        });
+        if (redir) params.set('redirect_uri', redir);
+        const resp = await fetch('https://discord.com/api/v10/oauth2/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString()
+        });
+        const data = await resp.json().catch(() => ({}));
+        return { ok: resp.ok, status: resp.status, data };
+      };
+
+      let result = await exchangeToken(configuredRedirect || undefined);
+      if (
+        !result.ok &&
+        !configuredRedirect &&
+        String(result.data?.error_description || result.data?.error || '')
+          .toLowerCase()
+          .includes('redirect_uri')
+      ) {
+        const fallbackOrigin = (req.headers.origin as string) || `${req.protocol}://${req.get('host')}`;
+        result = await exchangeToken(fallbackOrigin);
+      }
+
+      if (!result.ok || !result.data?.access_token) {
+        return res.status(result.status || 400).json({
+          error: result.data?.error || 'token_exchange_failed',
+          error_description: result.data?.error_description || 'Discord token exchange failed'
+        });
+      }
+
+      const scopes = String(result.data.scope || '').split(' ').filter(Boolean);
+      if (scopes.includes('guilds.join') && process.env.DISCORD_BOT_TOKEN && process.env.DISCORD_GUILD_ID) {
+        (async () => {
+          try {
+            const meResp = await fetch('https://discord.com/api/v10/users/@me', {
+              headers: { Authorization: `Bearer ${result.data.access_token}` }
+            });
+            if (!meResp.ok) return;
+            const me = await meResp.json() as any;
+            if (!me?.id) return;
+            await fetch(
+              `https://discord.com/api/v10/guilds/${process.env.DISCORD_GUILD_ID}/members/${me.id}`,
+              {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ access_token: result.data.access_token })
+              }
+            );
+          } catch {}
+        })();
+      }
+
+      return res.json({
+        access_token: result.data.access_token,
+        token_type: result.data.token_type,
+        scope: result.data.scope
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Discord OAuth exchange error' });
+    }
+  };
+
+  app.post('/api/exchange', handleDiscordExchange);
+  app.post('/api/token', handleDiscordExchange);
+
   app.get('/api/sync', (_req, res) => {
     const now = Date.now();
     const epoch = songsData.epoch || 1788247920000;

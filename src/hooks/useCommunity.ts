@@ -1,5 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { ActiveListener, ChatMessage, ChatUser, LeaderboardUser } from '../types';
+import {
+  inDiscordFrame,
+  initDiscord,
+  getDiscordAvatarUrl,
+  getDiscordDisplayName,
+} from '../discord';
 
 function getTabSessionId(): string {
   let sid = sessionStorage.getItem('sgss-tab-session-id');
@@ -38,6 +44,7 @@ function detectDiscordUser(): ChatUser | null {
         uid,
         name: name || `DiscordUser-${uid.slice(-4)}`,
         avatar: avatar || '',
+        isDiscord: true,
       };
       localStorage.setItem('sgss-uid', user.uid);
       localStorage.setItem('sgss-username', user.name);
@@ -54,6 +61,7 @@ function detectDiscordUser(): ChatUser | null {
         uid: savedUid,
         name: savedName || `DiscordUser-${savedUid.slice(-4)}`,
         avatar: savedAvatar,
+        isDiscord: true,
       };
     }
   } catch {
@@ -71,13 +79,13 @@ function getStoredBrowserUser(): ChatUser | null {
 
   // Valid sequential Listener S user: e.g. g-s1, g-s2...
   if (uid && /^g-s\d+$/i.test(uid) && name) {
-    return { uid, name, avatar };
+    return { uid, name, avatar, isDiscord: false };
   }
 
   // Custom user name explicitly set by user:
   const customName = localStorage.getItem('sgss-custom-name');
   if (uid && customName && /^g-s\d+$/i.test(uid)) {
-    return { uid, name: customName, avatar };
+    return { uid, name: customName, avatar, isDiscord: false };
   }
 
   return null;
@@ -85,15 +93,26 @@ function getStoredBrowserUser(): ChatUser | null {
 
 export function useCommunity() {
   const [currentUser, setCurrentUser] = useState<ChatUser>(() => {
-    // 1. Check for Discord user first
+    // 1. Check for Discord user from URL params or stored Discord session
     const discordUser = detectDiscordUser();
     if (discordUser) return discordUser;
 
-    // 2. Check for existing assigned Listener S browser user
+    // 2. Inside Discord Activity iframe, wait for Discord Embedded App SDK OAuth2
+    //    rather than immediately loading a previously cached Listener S<N> guest ID.
+    if (inDiscordFrame) {
+      return {
+        uid: '',
+        name: 'Connecting Discord...',
+        avatar: '',
+        isDiscord: true,
+      };
+    }
+
+    // 3. Check for existing assigned Listener S browser user
     const existing = getStoredBrowserUser();
     if (existing) return existing;
 
-    // 3. Temporary placeholder while registering sequential identifier
+    // 4. Temporary placeholder while registering sequential identifier
     return {
       uid: '',
       name: 'Connecting...',
@@ -115,20 +134,75 @@ export function useCommunity() {
   const currentUserRef = useRef<ChatUser>(currentUser);
   currentUserRef.current = currentUser;
 
-  // Register browser user if not yet registered
+  // Register Discord or browser user if not yet registered
   const registerUserIfNeeded = useCallback(async () => {
+    // 1. If running inside Discord Activity iframe, run @discord/embedded-app-sdk OAuth2
+    if (inDiscordFrame) {
+      try {
+        const discordAuth = await initDiscord();
+        if (discordAuth.user) {
+          const discordUser: ChatUser = {
+            uid: discordAuth.user.id,
+            name: getDiscordDisplayName(discordAuth.user),
+            avatar: getDiscordAvatarUrl(discordAuth.user),
+            isDiscord: true,
+          };
+
+          localStorage.setItem('sgss-uid', discordUser.uid);
+          localStorage.setItem('sgss-username', discordUser.name);
+          localStorage.setItem('sgss-avatar', discordUser.avatar);
+
+          const prevCustom = localStorage.getItem('sgss-custom-name');
+          if (prevCustom && /^Listener(\s+S\d+|-\w+)?$/i.test(prevCustom)) {
+            localStorage.removeItem('sgss-custom-name');
+          }
+
+          currentUserRef.current = discordUser;
+          setCurrentUser(discordUser);
+
+          try {
+            await fetch('/api/register-listener', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(discordUser),
+            });
+          } catch {
+            // Non-fatal; presence heartbeat will also sync it
+          }
+
+          return discordUser;
+        }
+      } catch (err) {
+        console.warn('[Community] Discord Activity auth failed:', err);
+      }
+    }
+
+    // 2. Fallback to URL params or cached Discord user
     const discord = detectDiscordUser();
     if (discord) {
+      currentUserRef.current = discord;
       setCurrentUser(discord);
+      try {
+        await fetch('/api/register-listener', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(discord),
+        });
+      } catch {
+        // Non-fatal
+      }
       return discord;
     }
 
+    // 3. Existing browser Listener S<N> user
     const existing = getStoredBrowserUser();
     if (existing) {
+      currentUserRef.current = existing;
       setCurrentUser(existing);
       return existing;
     }
 
+    // 4. Register a new sequential browser listener
     try {
       const res = await fetch('/api/register-listener', {
         method: 'POST',
@@ -144,9 +218,11 @@ export function useCommunity() {
           uid: data.uid,
           name: data.name,
           avatar: data.avatar || '',
+          isDiscord: Boolean(data.isDiscord),
         };
         localStorage.setItem('sgss-uid', assigned.uid);
         localStorage.setItem('sgss-username', assigned.name);
+        currentUserRef.current = assigned;
         setCurrentUser(assigned);
         return assigned;
       }
@@ -162,6 +238,7 @@ export function useCommunity() {
     };
     localStorage.setItem('sgss-uid', fallbackUser.uid);
     localStorage.setItem('sgss-username', fallbackUser.name);
+    currentUserRef.current = fallbackUser;
     setCurrentUser(fallbackUser);
     return fallbackUser;
   }, []);
@@ -333,7 +410,10 @@ export function useCommunity() {
         const uid = localStorage.getItem('sgss-uid') || currentUserRef.current.uid;
         const name = localStorage.getItem('sgss-username') || currentUserRef.current.name;
         const avatar = localStorage.getItem('sgss-avatar') || '';
-        setCurrentUser({ uid, name, avatar });
+        const isDiscord = Boolean(
+          (uid && /^\d{17,20}$/.test(uid)) || avatar.includes('discord')
+        );
+        setCurrentUser({ uid, name, avatar, isDiscord });
       }
     };
     window.addEventListener('storage', handleStorageChange);

@@ -21,7 +21,7 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Range',
+    'Access-Control-Allow-Headers': 'Content-Type, Range, Authorization',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
   };
 }
@@ -40,6 +40,53 @@ function isDiscordUser(uid, avatar) {
   if (uid && /^\d{17,20}$/.test(uid)) return true;
   if (avatar && (avatar.includes('discordapp') || avatar.includes('discord.com'))) return true;
   return false;
+}
+
+async function exchangeDiscordToken(clientId, clientSecret, code, redirectUri) {
+  const params = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: 'authorization_code',
+    code
+  });
+  if (redirectUri) {
+    params.set('redirect_uri', redirectUri);
+  }
+
+  const resp = await fetch('https://discord.com/api/v10/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString()
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  return { ok: resp.ok, status: resp.status, data };
+}
+
+async function tryAddUserToGuild(accessToken, env) {
+  if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_GUILD_ID) return;
+  try {
+    const meResp = await fetch('https://discord.com/api/v10/users/@me', {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (!meResp.ok) return;
+    const me = await meResp.json();
+    if (!me?.id) return;
+
+    await fetch(
+      `https://discord.com/api/v10/guilds/${env.DISCORD_GUILD_ID}/members/${me.id}`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bot ${env.DISCORD_BOT_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ access_token: accessToken })
+      }
+    );
+  } catch {
+    // Non-fatal: guilds.join auto-join is optional
+  }
 }
 
 // Build song lookup map for streaming
@@ -66,6 +113,83 @@ export default {
 
     const url = new URL(request.url);
     const pathname = url.pathname;
+
+    // 0. Public Discord configuration endpoint
+    if (pathname === '/api/discord-config' && request.method === 'GET') {
+      return jsonResponse({
+        clientId: env.DISCORD_CLIENT_ID || ''
+      });
+    }
+
+    // 0b. Discord Embedded App SDK OAuth2 code exchange endpoint
+    if ((pathname === '/api/exchange' || pathname === '/api/token') && request.method === 'POST') {
+      try {
+        const body = await request.json().catch(() => ({}));
+        const { code, client_id, clientId, redirect_uri } = body || {};
+
+        if (!code || typeof code !== 'string') {
+          return jsonResponse({ error: 'Authorization code is required' }, 400);
+        }
+
+        const effectiveClientId = env.DISCORD_CLIENT_ID || client_id || clientId;
+        const clientSecret = env.DISCORD_CLIENT_SECRET;
+
+        if (!effectiveClientId || !clientSecret) {
+          return jsonResponse(
+            { error: 'Discord OAuth is not configured on the server (missing client_id or DISCORD_CLIENT_SECRET)' },
+            500
+          );
+        }
+
+        const configuredRedirect = env.REDIRECT_URI || redirect_uri || '';
+        let result = await exchangeDiscordToken(
+          effectiveClientId,
+          clientSecret,
+          code,
+          configuredRedirect || undefined
+        );
+
+        // If Discord rejects due to missing redirect_uri, retry once using request origin
+        if (
+          !result.ok &&
+          !configuredRedirect &&
+          String(result.data?.error_description || result.data?.error || '')
+            .toLowerCase()
+            .includes('redirect_uri')
+        ) {
+          const fallbackOrigin = request.headers.get('origin') || url.origin;
+          result = await exchangeDiscordToken(
+            effectiveClientId,
+            clientSecret,
+            code,
+            fallbackOrigin
+          );
+        }
+
+        if (!result.ok || !result.data?.access_token) {
+          return jsonResponse(
+            {
+              error: result.data?.error || 'token_exchange_failed',
+              error_description: result.data?.error_description || 'Discord token exchange failed'
+            },
+            result.status || 400
+          );
+        }
+
+        const scopes = String(result.data.scope || '').split(' ').filter(Boolean);
+        if (scopes.includes('guilds.join')) {
+          ctx.waitUntil(tryAddUserToGuild(result.data.access_token, env));
+        }
+
+        return jsonResponse({
+          access_token: result.data.access_token,
+          token_type: result.data.token_type,
+          scope: result.data.scope
+        });
+      } catch (err) {
+        return jsonResponse({ error: 'Discord OAuth exchange error' }, 500);
+      }
+    }
 
     // 1. Synchronized Playback State API
     if (pathname === '/api/sync') {
@@ -165,7 +289,8 @@ export default {
             user: {
               uid: user?.uid || 'g-s1',
               name: user?.name || 'Listener S1',
-              avatar: user?.avatar || ''
+              avatar: user?.avatar || '',
+              isDiscord: isDiscordUser(user?.uid, user?.avatar) || undefined
             },
             replyTo: replyTo && replyTo.name ? {
               id: replyTo.id,
@@ -193,10 +318,32 @@ export default {
         const { uid, name, avatar } = body || {};
 
         if (isDiscordUser(uid, avatar)) {
+          const safeUid = encodeURIComponent(uid).replace(/\./g, '_');
+          const now = Date.now();
+          const uRes = await fetch(fbUrl(`/users/${safeUid}`));
+          const uData = await uRes.json().catch(() => null);
+          const resolvedName = (name && name.trim()) || (uData && uData.name) || 'Discord Listener';
+          const resolvedAvatar = avatar || (uData && uData.avatar) || '';
+
+          await fetch(fbUrl(`/users/${safeUid}`), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(uData || {}),
+              uid,
+              name: resolvedName,
+              avatar: resolvedAvatar,
+              seconds: (uData && typeof uData.seconds === 'number') ? uData.seconds : 0,
+              lastSeen: now,
+              firstSeen: (uData && uData.firstSeen) || now,
+              isDiscord: true
+            })
+          });
+
           return jsonResponse({
             uid,
-            name: name || 'Discord Listener',
-            avatar: avatar || '',
+            name: resolvedName,
+            avatar: resolvedAvatar,
             isDiscord: true
           });
         }
@@ -276,27 +423,34 @@ export default {
         const prevRes = await fetch(fbUrl(`/presence/${safeSessionId}`));
         const prevData = await prevRes.json();
 
+        let secondsToAdd = 0;
         if (prevData && prevData.lastBeat) {
           const deltaMs = now - prevData.lastBeat;
           if (deltaMs > 0 && deltaMs < 60_000) {
-            const secondsToAdd = deltaMs / 1000;
-            const uRes = await fetch(fbUrl(`/users/${safeUid}`));
-            const uData = await uRes.json();
-            const currentSeconds = (uData && typeof uData.seconds === 'number') ? uData.seconds : 0;
-
-            await fetch(fbUrl(`/users/${safeUid}`), {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                ...(uData || {}),
-                uid: effectiveUid,
-                name: effectiveName,
-                avatar: avatar || (uData ? uData.avatar : '') || '',
-                seconds: currentSeconds + secondsToAdd,
-                lastSeen: now
-              })
-            });
+            secondsToAdd = deltaMs / 1000;
           }
+        }
+
+        // Ensure /users/<uid> exists on first beat and stays updated on every beat
+        if (secondsToAdd > 0 || !prevData || prevData.uid !== effectiveUid || prevData.name !== effectiveName) {
+          const uRes = await fetch(fbUrl(`/users/${safeUid}`));
+          const uData = await uRes.json();
+          const currentSeconds = (uData && typeof uData.seconds === 'number') ? uData.seconds : 0;
+
+          await fetch(fbUrl(`/users/${safeUid}`), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(uData || {}),
+              uid: effectiveUid,
+              name: effectiveName,
+              avatar: avatar || (uData ? uData.avatar : '') || '',
+              seconds: currentSeconds + secondsToAdd,
+              lastSeen: now,
+              firstSeen: (uData && uData.firstSeen) || now,
+              isDiscord: isDiscord || (uData ? uData.isDiscord : undefined)
+            })
+          });
         }
 
         // Save session presence
@@ -307,6 +461,7 @@ export default {
             uid: effectiveUid,
             name: effectiveName,
             avatar: avatar || '',
+            isDiscord: isDiscord || undefined,
             lastBeat: now
           })
         });
@@ -335,6 +490,7 @@ export default {
                   uid: sess.uid,
                   name: sess.name,
                   avatar: sess.avatar || '',
+                  isDiscord: Boolean(sess.isDiscord || isDiscordUser(sess.uid, sess.avatar)),
                   lastBeat: sess.lastBeat,
                   tabCount: 1
                 });
